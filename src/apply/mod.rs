@@ -145,36 +145,6 @@ fn unwrap_rewrap_xml(
     )
 }
 
-// TODO: Remove once str_from_utf16_endian is stabilised.
-fn read_utf16_pairs(reader: &mut impl Read, bytepair_mapper: impl Fn([u8; 2]) -> u16) -> Result<Vec<u16>> {
-    let mut result = vec![];
-    let mut buf = vec![0; 0xFFFF];
-    let mut buf_next_start = 0;
-    loop {
-        let value = reader.read(&mut buf[buf_next_start..])?;
-        if value == 0 {
-            if buf_next_start != 0 {
-                bail!("UTF-16 decoding failed: partial bytepair");
-            }
-            break;
-        }
-        let mut it = buf[..value].chunks_exact(2);
-        for chunk in &mut it {
-            result.push(bytepair_mapper(chunk.try_into().unwrap()));
-        }
-        let rem = it.remainder();
-        match rem.len() {
-            0 => (),
-            1 => {
-                buf_next_start = rem.len();
-                buf[0] = rem[0];
-            }
-            _ => unreachable!(),
-        }
-    }
-    Ok(result)
-}
-
 fn read_exact_n(reader: &mut impl Read, buf: &mut [u8]) -> Result<(), (usize, std::io::Error)> {
     let mut nread = 0;
 
@@ -205,12 +175,16 @@ fn read_encoded_text(mut reader: impl Read) -> Result<String> {
         Ok(()) => (),
     };
 
-    let utf16_pairs = if &peek == b"\xFF\xFE" {
+    if &peek == b"\xFF\xFE" {
         trace!("Transcoding UTF-16 LE file into UTF-8");
-        read_utf16_pairs(&mut reader, u16::from_le_bytes)?
+        let mut tmp = Vec::new();
+        reader.read_to_end(&mut tmp)?;
+        Ok(String::from_utf16le(&tmp)?)
     } else if &peek == b"\xFE\xFF" {
         trace!("Transcoding UTF-16 BE file into UTF-8");
-        read_utf16_pairs(&mut reader, u16::from_be_bytes)?
+        let mut tmp = Vec::new();
+        reader.read_to_end(&mut tmp)?;
+        Ok(String::from_utf16be(&tmp)?)
     } else {
         let mut result;
 
@@ -232,10 +206,9 @@ fn read_encoded_text(mut reader: impl Read) -> Result<String> {
         }
 
         reader.read_to_string(&mut result)?;
-        return Ok(result);
-    };
 
-    String::from_utf16(&utf16_pairs).map_err(Into::into)
+        Ok(result)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
