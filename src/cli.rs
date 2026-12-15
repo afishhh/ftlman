@@ -233,17 +233,18 @@ pub fn main(command: Command) -> Result<()> {
                         )
                     })
                     .collect(),
-                |stage| match stage {
+                &mut |stage| match stage {
                     crate::apply::ApplyStage::Preparing => {
                         info!("Preparing...")
                     }
                     crate::apply::ApplyStage::Mod { .. } => {}
-                    crate::apply::ApplyStage::Repacking => {
-                        info!("Repacking...")
+                    crate::apply::ApplyStage::Packing { file_idx, .. } => {
+                        if file_idx == 0 {
+                            info!("Packing...")
+                        }
                     }
                     _ => unreachable!(),
                 },
-                true,
                 Some(&mut diagnostics),
                 true,
             );

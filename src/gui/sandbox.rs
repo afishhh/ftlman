@@ -1,6 +1,5 @@
 use std::{
     borrow::Cow,
-    collections::HashMap,
     ops::Range,
     path::Path,
     sync::{
@@ -21,61 +20,25 @@ use eframe::egui::{
 };
 use egui_extras::syntax_highlighting;
 use log::debug;
-use once_cell::unsync::OnceCell;
 use parking_lot::Mutex;
 use regex::Regex;
 use silpkg::sync::Pkg;
 use speedy_xml::reader::Options;
 
 use crate::{
-    apply::{self, LuaPkgFS},
+    apply,
     gui::ansi::layout_diagnostic_messages,
     l,
     lua::{
         ModLuaRuntime,
-        io::{LuaFS, LuaFileStats, LuaFileType},
+        io::{LuaFS, LuaOverlayFS, LuaVfsFS},
     },
     render_error_chain,
     validate::{Diagnostics, FileDiagnosticBuilder, xml::validate_xml},
+    vfs::{Vfs, VfsPkgArchive, VfsTree},
 };
 
 use super::{WindowState, regexedit::RegexEdit};
-
-struct PkgOverlayFS<'a> {
-    pkg: LuaPkgFS<'a>,
-    overlay: HashMap<String, Vec<u8>>,
-}
-
-impl LuaFS for PkgOverlayFS<'_> {
-    fn stat(&mut self, path: &str) -> std::io::Result<Option<crate::lua::io::LuaFileStats>> {
-        self.overlay.get(path).map_or_else(
-            || self.pkg.stat(path),
-            |b| {
-                Ok(Some(LuaFileStats {
-                    length: Some(b.len() as u64),
-                    kind: LuaFileType::File,
-                }))
-            },
-        )
-    }
-
-    fn ls(&mut self, path: &str) -> std::io::Result<Vec<crate::lua::io::LuaDirEnt>> {
-        self.pkg.1.ls(path)
-    }
-
-    fn read_whole(&mut self, path: &str) -> std::io::Result<Vec<u8>> {
-        self.overlay
-            .get(path)
-            .map_or_else(|| self.pkg.read_whole(path), |b| Ok(b.clone()))
-    }
-
-    fn write_whole(&mut self, path: &str, data: &[u8]) -> std::io::Result<()> {
-        self.pkg.1.write(path, || {
-            self.overlay.insert(path.to_owned(), data.to_vec());
-            Ok(())
-        })
-    }
-}
 
 struct Shared {
     output: Mutex<Output>,
@@ -93,10 +56,14 @@ enum PatchWorkerCommand {
     },
 }
 
-struct PatchWorker {
-    pkg: Pkg<std::fs::File>,
-    // TODO: Replace with std variant after https://github.com/rust-lang/rust/issues/109737
-    lua: OnceCell<ModLuaRuntime>,
+struct LuaState<'vfs> {
+    rt: ModLuaRuntime,
+    pkgfs: LuaVfsFS<'vfs>,
+}
+
+struct PatchWorker<'vfs> {
+    pkg: VfsPkgArchive<'vfs>,
+    lua: Option<LuaState<'vfs>>,
 
     receiver: mpsc::Receiver<PatchWorkerCommand>,
     shared: SharedArc,
@@ -144,26 +111,40 @@ fn extract_lua_error_diagnostic<'a>(
     Some(())
 }
 
-impl PatchWorker {
+// TODO: replace once feature option_get_or_try_insert_with is stable
+pub fn option_get_or_try_insert_with<T, E>(
+    option: &mut Option<T>,
+    f: impl FnOnce() -> Result<T, E>,
+) -> Result<&mut T, E> {
+    if option.is_none() {
+        *option = Some(f()?);
+    }
+
+    Ok(option.as_mut().unwrap())
+}
+
+impl<'vfs> PatchWorker<'vfs> {
     fn start(pkg: Pkg<std::fs::File>, output: SharedArc) -> mpsc::SyncSender<PatchWorkerCommand> {
         let (csend, crecv) = mpsc::sync_channel(0);
 
         std::thread::spawn({
             move || {
-                (Self {
-                    pkg,
-                    lua: OnceCell::new(),
-                    receiver: crecv,
-                    shared: output,
+                Vfs::with_new(move |vfs| {
+                    (PatchWorker {
+                        pkg: VfsPkgArchive::new(vfs, pkg, "ftl.dat".to_owned()),
+                        lua: None,
+                        receiver: crecv,
+                        shared: output,
+                    })
+                    .main(vfs)
                 })
-                .main()
             }
         });
 
         csend
     }
 
-    fn main(&mut self) {
+    fn main(&mut self, _vfs: &'vfs Vfs<'vfs>) {
         while let Ok(command) = self.receiver.recv() {
             match command {
                 PatchWorkerCommand::Patch {
@@ -173,11 +154,13 @@ impl PatchWorker {
                     ctx,
                 } => {
                     let start = Instant::now();
-                    let source_text = match self
+                    let source_file = self
                         .pkg
-                        .open(&source_path)
-                        .map_err(std::io::Error::from)
-                        .and_then(std::io::read_to_string)
+                        .files()
+                        .find_map(|(entry, file)| (entry.name() == source_path).then_some(file));
+                    let source_text = match source_file
+                        .ok_or(std::io::ErrorKind::NotFound.into())
+                        .and_then(|x| x.with_read(|reader| std::io::read_to_string(reader)))
                     {
                         Ok(text) => text,
                         Err(err) => {
@@ -210,35 +193,43 @@ impl PatchWorker {
                                 Err(None)
                             }
                         }
-                        PatchMode::LuaAppend => self
-                            .lua
-                            .get_or_try_init(ModLuaRuntime::new)
-                            .map_err(|e| Some(anyhow::Error::from(e)))
-                            .and_then(|rt| {
-                                let mut overlay = PkgOverlayFS {
-                                    pkg: LuaPkgFS::new(&mut self.pkg).context("Failed to create archive filesystem")?,
-                                    overlay: HashMap::new(),
-                                };
-                                match rt.with_filesystems([("pkg", &mut overlay as &mut dyn LuaFS)], || {
-                                    Ok(apply::apply_one_lua(&source_text, &patch, "=<patch>", None, rt))
-                                }) {
-                                    Ok(Ok(ok)) => Ok(ok),
-                                    Err(err) => Err(Some(anyhow::Error::from(err))),
-                                    Ok(Err(err)) => {
-                                        if err
-                                            .downcast_ref::<mlua::Error>()
-                                            .and_then(|error| {
-                                                extract_lua_error_diagnostic(&patch, &mut file_diagnostics, error)
-                                            })
-                                            .is_some()
-                                        {
-                                            Err(None)
-                                        } else {
-                                            Err(Some(err))
-                                        }
+                        PatchMode::LuaAppend => option_get_or_try_insert_with(&mut self.lua, || -> Result<_> {
+                            let mut pkg_tree = VfsTree::new();
+
+                            for (entry, file) in self.pkg.files() {
+                                pkg_tree
+                                    .write(entry.name(), file, true, false)
+                                    .context("Failed to insert file from ftl.dat into VFS")?;
+                            }
+
+                            Ok(LuaState {
+                                rt: ModLuaRuntime::new()?,
+                                pkgfs: LuaVfsFS::new(pkg_tree, false),
+                            })
+                        })
+                        .map_err(Some)
+                        .and_then(|LuaState { rt, pkgfs }| {
+                            let mut overlay = LuaOverlayFS::new(LuaVfsFS::new(VfsTree::new(), true), pkgfs);
+                            match rt.with_filesystems([("pkg", &mut overlay as &mut dyn LuaFS)], || {
+                                Ok(apply::apply_one_lua(&source_text, &patch, "=<patch>", None, rt))
+                            }) {
+                                Ok(Ok(ok)) => Ok(ok),
+                                Err(err) => Err(Some(anyhow::Error::from(err))),
+                                Ok(Err(err)) => {
+                                    if err
+                                        .downcast_ref::<mlua::Error>()
+                                        .and_then(|error| {
+                                            extract_lua_error_diagnostic(&patch, &mut file_diagnostics, error)
+                                        })
+                                        .is_some()
+                                    {
+                                        Err(None)
+                                    } else {
+                                        Err(Some(err))
                                     }
                                 }
-                            }),
+                            }
+                        }),
                     };
                     let end = Instant::now();
                     debug!("Sandbox patching took {:.1}ms", (end - start).as_secs_f64() * 1000.);
