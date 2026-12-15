@@ -194,7 +194,7 @@ pub fn install_update(update: InternalInstallUpdateCommand) -> Result<Infallible
 
     debug!(
         "Installer process updating from {} to {}",
-        update.old_version, &*PARSED_VERSION
+        update.old_version, *PARSED_VERSION
     );
     debug!("Temporary directory is {}", update.tmp_path.display());
     debug!("Installation directory is {}", update.install_path.display());
