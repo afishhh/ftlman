@@ -1,4 +1,4 @@
-use std::{fs::File, io::Cursor, path::Path};
+use std::{borrow::Cow, fs::File, io::Cursor, path::Path};
 
 use anyhow::{Context, Result};
 use zip::ZipArchive;
@@ -8,8 +8,9 @@ use crate::bps;
 pub fn install(ftl: &Path, zip: &mut ZipArchive<Cursor<Vec<u8>>>, patch_data: Option<&[u8]>) -> Result<()> {
     let dlls: Vec<_> = zip
         .file_names()
+        .filter_map(Result::ok)
+        .map(Cow::into_owned)
         .filter(|x| x.ends_with(".dll"))
-        .map(ToOwned::to_owned)
         .collect();
 
     for dll in dlls {
