@@ -33,7 +33,6 @@ use parking_lot::Mutex;
 use poll_promise::Promise;
 use serde::{Deserialize, Serialize};
 use validate::Diagnostics;
-use walkdir::WalkDir;
 use zip::ZipArchive;
 
 mod append;
@@ -53,6 +52,7 @@ mod scan;
 mod update;
 mod util;
 mod validate;
+mod vfs;
 mod xmltree;
 
 use apply::ApplyStage;
@@ -312,7 +312,7 @@ impl ThemeSetting {
         base
     }
 
-    pub fn apply_to_progress_bar(&self, bar: egui::ProgressBar) -> egui::ProgressBar {
+    fn apply_to_progress_bar(&self, bar: egui::ProgressBar) -> egui::ProgressBar {
         if self.style.is_flat() {
             bar.corner_radius(egui::CornerRadius::default())
         } else {
@@ -330,7 +330,7 @@ fn value_false() -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Settings {
+struct Settings {
     mod_directory: PathBuf,
     #[serde(default)]
     ftl_directory: Option<PathBuf>,
@@ -340,8 +340,6 @@ pub struct Settings {
     zips_are_mods: bool,
     #[serde(default = "value_true")]
     ftl_is_zip: bool,
-    #[serde(default = "value_true")]
-    repack_ftl_data: bool,
     #[serde(default = "value_false")]
     disable_hs_installer: bool,
     #[serde(default = "value_true")]
@@ -372,7 +370,7 @@ impl Settings {
         }
     }
 
-    pub fn load(path: &Path) -> Option<Settings> {
+    fn load(path: &Path) -> Option<Settings> {
         if path.exists() {
             serde_json::de::from_reader(File::open(path).expect("failed to open settings file"))
                 .expect("failed to deserialize settings file")
@@ -381,7 +379,7 @@ impl Settings {
         }
     }
 
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+    fn save(&self, path: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(path.parent().unwrap())?;
         fs_write_atomic(path, &serde_json::to_vec(self)?)?;
         Ok(())
@@ -408,7 +406,6 @@ impl Settings {
             zips_are_mods: true,
             dirs_are_mods: true,
             ftl_is_zip: true,
-            repack_ftl_data: true,
             disable_hs_installer: false,
             autoupdate: true,
             warn_about_missing_hyperspace: true,
@@ -429,7 +426,7 @@ impl Default for ThemeSetting {
     }
 }
 
-pub struct SharedState {
+struct SharedState {
     // whether something is currently being done with the mods
     // (if this is true and apply_state is None that means we're scanning)
     locked: bool,
@@ -449,7 +446,7 @@ enum CurrentTask {
 }
 
 impl CurrentTask {
-    pub fn is_idle(&self) -> bool {
+    fn is_idle(&self) -> bool {
         match self {
             CurrentTask::Scan(p) => p.ready().is_some(),
             CurrentTask::Apply(p) => p.ready().is_some(),
@@ -457,7 +454,7 @@ impl CurrentTask {
         }
     }
 
-    pub fn is_apply(&self) -> bool {
+    fn is_apply(&self) -> bool {
         match self {
             CurrentTask::Apply(p) => p.ready().is_none(),
             _ => false,
@@ -516,7 +513,7 @@ struct ErrorPopup {
 
 impl ErrorPopup {
     #[must_use]
-    pub fn new(title: String, error: &anyhow::Error) -> Self {
+    fn new(title: String, error: &anyhow::Error) -> Self {
         Self {
             id: egui::Id::new((
                 "error popup",
@@ -532,7 +529,7 @@ impl ErrorPopup {
     }
 
     #[must_use]
-    pub fn create_and_log(title: impl Into<String>, error: &anyhow::Error) -> Box<Self> {
+    fn create_and_log(title: impl Into<String>, error: &anyhow::Error) -> Box<Self> {
         let new = Self::new(title.into(), error);
         new.log();
         Box::new(new)
@@ -909,14 +906,13 @@ impl App {
         let ctx = ctx.clone();
         let ftl_path = self.settings.ftl_directory.clone().unwrap();
         let shared = self.shared.clone();
-        let settings = self.settings.clone();
         let hs = match self.hyperspace_installer {
             Some(Ok(Ok(ref installer))) => Some(installer.clone()),
             _ => None,
         };
         self.current_task = CurrentTask::Apply(Promise::spawn_thread("task", move || {
             let mut diagnostics = Diagnostics::new();
-            let result = apply::apply(ftl_path, shared, hs, settings, Some(&mut diagnostics));
+            let result = apply::apply(ftl_path, shared, hs, Some(&mut diagnostics));
             ctx.request_repaint();
             (result, diagnostics)
         }));
@@ -1038,10 +1034,6 @@ impl App {
                                         ui.spinner();
                                         ui.strong(l!("status-preparing"));
                                     }
-                                    ApplyStage::Repacking => {
-                                        ui.spinner();
-                                        ui.strong(l!("status-repacking"));
-                                    }
                                     ApplyStage::Mod {
                                         mod_name,
                                         file_idx,
@@ -1053,6 +1045,20 @@ impl App {
                                         ui.add(bar.text(
                                             l!("status-applying-mod",
                                                 "mod" => mod_name
+                                            ),
+                                        ));
+                                    }
+                                    ApplyStage::Packing {
+                                        file_idx,
+                                        files_total,
+                                    } => {
+                                        let bar = self.settings.theme.apply_to_progress_bar(
+                                            egui::ProgressBar::new(*file_idx as f32 / *files_total as f32)
+                                        );
+                                        ui.add(bar.text(
+                                            l!("status-packing",
+                                                "done" => *file_idx,
+                                                "total" => *files_total,
                                             ),
                                         ));
                                     }
@@ -1634,9 +1640,6 @@ impl App {
                     }
 
                     ui.collapsing(l!("settings-advanced-header"), |ui| {
-                        ui.checkbox(&mut self.settings.repack_ftl_data, l!("settings-repack-archive"))
-                            .on_hover_text(l!("settings-repack-archive-tooltip"));
-
                         if ui
                             .checkbox(
                                 &mut self.settings.disable_hs_installer,
@@ -2042,27 +2045,27 @@ impl ModOrder {
 }
 
 #[derive(Clone)]
-pub enum ModSource {
+enum ModSource {
     Directory { path: PathBuf },
     Zip { path: PathBuf },
     // Used for Hyperspace.ftl
-    InMemoryZip { filename: String, data: Vec<u8> },
+    InMemoryZip { filename: String, data: Arc<Vec<u8>> },
 }
 
-pub trait ReadSeek: Read + Seek {}
+trait ReadSeek: Read + Seek {}
 impl<T: Read + Seek> ReadSeek for T {}
 
-pub enum OpenModHandle<'a> {
+enum OpenModHandle {
     Directory {
         path: PathBuf,
     },
     Zip {
-        archive: ZipArchive<Box<dyn ReadSeek + Send + Sync + 'a>>,
+        archive: ZipArchive<Box<dyn ReadSeek + Send + Sync + 'static>>,
     },
 }
 
 impl ModSource {
-    pub fn filename(&self) -> &str {
+    fn filename(&self) -> &str {
         match self {
             ModSource::Directory { path } | ModSource::Zip { path } => path
                 .file_name()
@@ -2073,7 +2076,7 @@ impl ModSource {
         }
     }
 
-    pub fn new(settings: &Settings, path: PathBuf) -> Option<Self> {
+    fn new(settings: &Settings, path: PathBuf) -> Option<Self> {
         if path.is_dir() {
             if settings.dirs_are_mods {
                 Some(ModSource::Directory { path })
@@ -2091,7 +2094,7 @@ impl ModSource {
         }
     }
 
-    pub fn open(&self) -> Result<OpenModHandle<'_>> {
+    fn open(&self) -> Result<OpenModHandle> {
         Ok(match self {
             Self::Directory { path } => {
                 // This is helpful for error reporting, to make sure opening a directory mod
@@ -2105,24 +2108,27 @@ impl ModSource {
             Self::Zip { path } => OpenModHandle::Zip {
                 archive: zip::ZipArchive::new(Box::new(std::fs::File::open(path)?) as Box<dyn ReadSeek + Send + Sync>)?,
             },
-            Self::InMemoryZip { data, .. } => OpenModHandle::Zip {
-                archive: zip::ZipArchive::new(
-                    Box::new(Cursor::new(data.as_slice())) as Box<dyn ReadSeek + Send + Sync>
-                )?,
-            },
+            Self::InMemoryZip { data, .. } => {
+                struct HandleData(Arc<Vec<u8>>);
+
+                impl AsRef<[u8]> for HandleData {
+                    fn as_ref(&self) -> &[u8] {
+                        &self.0
+                    }
+                }
+
+                OpenModHandle::Zip {
+                    archive: zip::ZipArchive::new(
+                        Box::new(Cursor::new(HandleData(data.clone()))) as Box<dyn ReadSeek + Send + Sync>
+                    )?,
+                }
+            }
         })
     }
 }
 
-impl OpenModHandle<'_> {
-    pub fn open(&mut self, name: &str) -> Result<Box<dyn Read + '_>> {
-        Ok(match self {
-            OpenModHandle::Directory { path } => Box::new(std::fs::File::open(path.join(name))?),
-            OpenModHandle::Zip { archive } => Box::new(archive.by_name(name)?),
-        })
-    }
-
-    pub fn open_if_exists<'a>(&'a mut self, name: &str) -> Result<Option<Box<dyn Read + 'a>>> {
+impl OpenModHandle {
+    fn open_if_exists<'a>(&'a mut self, name: &str) -> Result<Option<Box<dyn Read + 'a>>> {
         Ok(Some(match self {
             OpenModHandle::Directory { path } => match std::fs::File::open(path.join(name)) {
                 Ok(handle) => Box::new(handle),
@@ -2135,61 +2141,6 @@ impl OpenModHandle<'_> {
                 Err(e) => return Err(e.into()),
             }),
         }))
-    }
-
-    pub fn paths(&mut self) -> Result<Vec<String>> {
-        match self {
-            Self::Directory { path } => {
-                let mut out = Vec::new();
-
-                for result in WalkDir::new(&path).into_iter() {
-                    let entry = result?;
-
-                    if entry.file_type().is_file() {
-                        let components = entry.path().strip_prefix(&path).unwrap().components();
-                        let mut output = String::new();
-                        for component in components {
-                            if !output.is_empty() {
-                                output.push('/');
-                            }
-
-                            match component {
-                                std::path::Component::Normal(os_str) => output.push_str(os_str.to_str().unwrap()),
-                                _ => unreachable!(),
-                            }
-                        }
-
-                        out.push(output);
-                    }
-                }
-
-                Ok(out)
-            }
-            Self::Zip { archive } => {
-                let mut out = Vec::new();
-
-                for name in archive
-                    .file_names()
-                    .filter_map(Result::ok)
-                    .map(Cow::into_owned)
-                    .collect::<Vec<String>>()
-                {
-                    if !name.ends_with(['/', '\\']) {
-                        out.push(
-                            archive
-                                .by_name(&name)?
-                                .enclosed_name()
-                                .unwrap()
-                                .to_str()
-                                .unwrap()
-                                .to_string(),
-                        );
-                    }
-                }
-
-                Ok(out)
-            }
-        }
     }
 }
 

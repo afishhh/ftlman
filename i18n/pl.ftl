@@ -16,7 +16,7 @@ status-patch-download = Pobieranie patcha dla {$version}
 status-patch-download2 = Pobieranie patcha dla {$version} ({$done}/{$total})
 status-hyperspace-install = Instalowanie Hyperspace
 status-applying-mod = Instalowanie {$mod}
-status-repacking = Repakowanie archiwum
+status-packing = Pakowanie archiwum ({$done}/{$total})
 status-scanning-mods = Skanowanie folderu modów
 
 invalid-ftl-directory = Niepoprawny folder FTL

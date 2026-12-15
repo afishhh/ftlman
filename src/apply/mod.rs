@@ -1,8 +1,7 @@
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap, HashSet, btree_map::Entry},
-    fs::File,
-    io::{Cursor, Read, Seek, Write},
+    collections::{HashMap, HashSet},
+    io::{Cursor, Read},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
     time::Instant,
@@ -13,19 +12,20 @@ use anyhow::{Context, Result, anyhow, bail};
 use log::{info, trace, warn};
 use parking_lot::Mutex;
 use regex::Regex;
-use silpkg::sync::Pkg;
+use walkdir::WalkDir;
 use zip::ZipArchive;
 
 use crate::{
-    HyperspaceState, Mod, ModSource, OpenModHandle, Settings, SharedState,
+    HyperspaceState, Mod, ModSource, OpenModHandle, SharedState,
     cache::CACHE,
     hyperspace,
     lua::{
         LuaContext, ModLuaRuntime,
-        io::{LuaDirEnt, LuaDirectoryFS, LuaFS, LuaFileStats, LuaFileType},
+        io::{LuaDirectoryFS, LuaFS, LuaVfsFS},
     },
     util::{concat_into_box, convert_lf_to_crlf},
     validate::{Diagnostics, OptionExt},
+    vfs::{Vfs, VfsPkgArchive, VfsTree, VfsZipArchive, VirtualFile, path_tree},
     xmltree::{self, SimpleTreeBuilder, SimpleTreeEmitter, dom::DomTreeEmitter, emitter::TreeEmitter},
 };
 
@@ -50,7 +50,10 @@ pub enum ApplyStage {
         file_idx: usize,
         files_total: usize,
     },
-    Repacking,
+    Packing {
+        file_idx: usize,
+        files_total: usize,
+    },
 }
 
 pub fn unwrap_xml_text(xml_text: &str) -> Cow<'_, str> {
@@ -353,248 +356,6 @@ pub fn apply_one_lua(
     )
 }
 
-pub enum VirtualFileTree {
-    File,
-    Directory(BTreeMap<String, VirtualFileTree>),
-}
-
-impl VirtualFileTree {
-    fn from_paths(paths: impl IntoIterator<Item = impl AsRef<str>>) -> Result<VirtualFileTree> {
-        let mut root: BTreeMap<String, VirtualFileTree> = BTreeMap::new();
-
-        for path in paths {
-            let mut current = &mut root;
-            let mut it = path.as_ref().split(['/', '\\']);
-            let last = it.next_back().unwrap();
-            for component in it {
-                match current
-                    .entry(component.to_owned())
-                    .or_insert_with(|| VirtualFileTree::Directory(BTreeMap::new()))
-                {
-                    VirtualFileTree::File => bail!("Invalid file tree in pkg archive: file overlaps directory"),
-                    VirtualFileTree::Directory(next) => current = next,
-                }
-            }
-
-            match current.entry(last.to_owned()) {
-                Entry::Vacant(vacant) => {
-                    vacant.insert(VirtualFileTree::File);
-                }
-                Entry::Occupied(_) => {
-                    bail!("Invalid file tree in pkg archive: duplicate file or directory overlaps file")
-                }
-            }
-        }
-
-        Ok(VirtualFileTree::Directory(root))
-    }
-
-    fn traverse(&mut self, path: &str) -> Option<&mut VirtualFileTree> {
-        let mut current = match self {
-            VirtualFileTree::File => return None,
-            VirtualFileTree::Directory(map) => map,
-        };
-        let mut it = path.split('/');
-        let last = it.next_back().unwrap();
-        for component in it {
-            match current.get_mut(component)? {
-                VirtualFileTree::File => return None,
-                VirtualFileTree::Directory(next) => current = next,
-            }
-        }
-        current.get_mut(last)
-    }
-
-    pub fn stat(
-        &mut self,
-        path: &str,
-        on_file: impl FnOnce() -> std::io::Result<LuaFileStats>,
-    ) -> std::io::Result<Option<LuaFileStats>> {
-        match self.traverse(path) {
-            Some(VirtualFileTree::Directory(_)) => Ok(Some(LuaFileStats {
-                length: None,
-                kind: LuaFileType::Directory,
-            })),
-            Some(VirtualFileTree::File) => on_file().map(Some),
-            None => Ok(None),
-        }
-    }
-
-    pub fn ls(&mut self, path: &str) -> std::io::Result<Vec<LuaDirEnt>> {
-        match self.traverse(path) {
-            Some(VirtualFileTree::Directory(children)) => Ok(children
-                .iter()
-                .map(|(key, value)| LuaDirEnt {
-                    filename: key.clone(),
-                    kind: match value {
-                        VirtualFileTree::File => LuaFileType::File,
-                        VirtualFileTree::Directory(..) => LuaFileType::Directory,
-                    },
-                })
-                .collect()),
-            Some(VirtualFileTree::File) => Err(std::io::ErrorKind::NotADirectory.into()),
-            None => Err(std::io::ErrorKind::NotFound.into()),
-        }
-    }
-
-    pub fn read(&mut self, path: &str, on_file: impl FnOnce() -> std::io::Result<Vec<u8>>) -> std::io::Result<Vec<u8>> {
-        match self.traverse(path) {
-            Some(VirtualFileTree::Directory(_)) => Err(std::io::ErrorKind::IsADirectory.into()),
-            Some(VirtualFileTree::File) => on_file(),
-            None => Err(std::io::ErrorKind::NotFound.into()),
-        }
-    }
-
-    fn traverse_for_write(&mut self, path: &str) -> std::io::Result<Entry<'_, String, VirtualFileTree>> {
-        let mut current = match self {
-            VirtualFileTree::File => return Err(std::io::ErrorKind::NotADirectory.into()),
-            VirtualFileTree::Directory(map) => map,
-        };
-        let mut it = path.split('/');
-        let last = it.next_back().unwrap();
-        for component in it {
-            match current
-                .entry(component.to_owned())
-                .or_insert_with(|| VirtualFileTree::Directory(BTreeMap::new()))
-            {
-                VirtualFileTree::File => return Err(std::io::ErrorKind::NotADirectory.into()),
-                VirtualFileTree::Directory(next) => current = next,
-            }
-        }
-
-        Ok(current.entry(last.to_owned()))
-    }
-
-    pub fn write(&mut self, path: &str, on_file: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
-        match self.traverse_for_write(path)? {
-            Entry::Occupied(entry) if matches!(entry.get(), VirtualFileTree::Directory(..)) => {
-                Err(std::io::ErrorKind::IsADirectory.into())
-            }
-            entry => {
-                on_file()?;
-                entry.or_insert(VirtualFileTree::File);
-                Ok(())
-            }
-        }
-    }
-}
-
-pub struct LuaPkgFS<'a>(&'a mut Pkg<File>, pub VirtualFileTree);
-
-impl<'a> LuaPkgFS<'a> {
-    pub fn new(pkg: &'a mut Pkg<File>) -> Result<Self> {
-        let vft = VirtualFileTree::from_paths(pkg.paths()).context("Failed to create virtual file tree")?;
-
-        Ok(Self(pkg, vft))
-    }
-}
-
-impl LuaFS for LuaPkgFS<'_> {
-    fn stat(&mut self, path: &str) -> std::io::Result<Option<LuaFileStats>> {
-        self.1.stat(path, || {
-            let length = match self.0.metadata(path) {
-                Some(metadata) => metadata.uncompressed_size,
-                None => unreachable!(),
-            };
-
-            Ok(LuaFileStats {
-                length: Some(length.into()),
-                kind: LuaFileType::File,
-            })
-        })
-    }
-
-    fn ls(&mut self, path: &str) -> std::io::Result<Vec<LuaDirEnt>> {
-        self.1.ls(path)
-    }
-
-    fn read_whole(&mut self, path: &str) -> std::io::Result<Vec<u8>> {
-        self.1.read(path, || {
-            let mut out = Vec::new();
-            let mut reader = self.0.open(path)?;
-            reader.read_to_end(&mut out)?;
-            Ok(out)
-        })
-    }
-
-    fn write_whole(&mut self, path: &str, data: &[u8]) -> std::io::Result<()> {
-        self.1.write(path, || {
-            let temporary_name = format!("_ftlman_atomic_write_{path}");
-
-            let mut write = || -> std::io::Result<()> {
-                let mut writer = self.0.insert(
-                    temporary_name.clone(),
-                    silpkg::Flags {
-                        compression: silpkg::EntryCompression::None,
-                    },
-                )?;
-                writer.write_all(data)?;
-                Ok(())
-            };
-
-            match write() {
-                Ok(_) => self.0.replace(&temporary_name, path.to_owned()).map_err(Into::into),
-                Err(error) => {
-                    _ = self.0.remove(&temporary_name);
-                    Err(error)
-                }
-            }
-        })
-    }
-}
-
-struct LuaZipFS<'a, S: Read + Seek>(&'a mut ZipArchive<S>, VirtualFileTree);
-
-impl<S: Read + Seek> LuaFS for LuaZipFS<'_, S> {
-    fn stat(&mut self, path: &str) -> std::io::Result<Option<LuaFileStats>> {
-        self.1.stat(path, || {
-            let f = self.0.by_name(path)?;
-            let length = f.size();
-            Ok(LuaFileStats {
-                length: Some(length),
-                kind: LuaFileType::File,
-            })
-        })
-    }
-
-    fn ls(&mut self, path: &str) -> std::io::Result<Vec<LuaDirEnt>> {
-        self.1.ls(path)
-    }
-
-    fn read_whole(&mut self, path: &str) -> std::io::Result<Vec<u8>> {
-        self.1.read(path, || {
-            let mut out = Vec::new();
-            let mut reader = self.0.by_name(path)?;
-            reader.read_to_end(&mut out)?;
-            Ok(out)
-        })
-    }
-
-    fn write_whole(&mut self, _path: &str, _data: &[u8]) -> std::io::Result<()> {
-        Err(std::io::ErrorKind::ReadOnlyFilesystem.into())
-    }
-}
-
-fn make_lua_filesystems<'a, 'b>(
-    pkg: &'a mut Pkg<File>,
-    mod_handle: &'b mut OpenModHandle,
-) -> Result<(LuaPkgFS<'a>, Box<dyn LuaFS + 'b>)> {
-    Ok((
-        LuaPkgFS::new(pkg).context("Failed to create archive filesystem")?,
-        match mod_handle {
-            OpenModHandle::Directory { path } => Box::new(
-                LuaDirectoryFS::new(path.clone()).context("Failed to create virtual filesystem for directory")?,
-            ),
-            OpenModHandle::Zip { archive } => {
-                let zip_vft =
-                    VirtualFileTree::from_paths(archive.file_names().filter_map(Result::ok).map(Cow::into_owned))
-                        .context("Failed to create virtual file tree for zip file")?;
-                Box::new(LuaZipFS(archive, zip_vft))
-            }
-        },
-    ))
-}
-
 fn log_diagnostic_messages(messages: &[Group<'_>]) {
     let renderer = annotate_snippets::Renderer::styled().decor_style(DecorStyle::Unicode);
     for message in messages {
@@ -602,64 +363,177 @@ fn log_diagnostic_messages(messages: &[Group<'_>]) {
     }
 }
 
-pub fn apply_ftl(
-    ftl_path: &Path,
-    mods: Vec<Mod>,
-    mut on_progress: impl FnMut(ApplyStage),
-    repack: bool,
-    mut diagnostics: Option<&mut Diagnostics<'_>>,
-    print_diagnostics: bool,
-) -> Result<()> {
-    on_progress(ApplyStage::Preparing);
+#[allow(clippy::type_complexity)]
+fn index_mod<'vfs>(
+    vfs: &'vfs Vfs<'vfs>,
+    handle: OpenModHandle,
+    name: String,
+) -> Result<(Box<dyn LuaFS + 'vfs>, Vec<(String, VirtualFile<'vfs>)>)> {
+    let mut files = Vec::new();
 
-    let data_file = {
-        const BACKUP_FILENAME: &str = "ftl.dat.vanilla";
-        let vanilla_path = ftl_path.join(BACKUP_FILENAME);
-        let original_path = ftl_path.join("ftl.dat");
+    let lua_fs: Box<dyn LuaFS + 'vfs> = match handle {
+        OpenModHandle::Directory { path } => {
+            for result in WalkDir::new(&path).into_iter() {
+                let entry = result?;
 
-        if vanilla_path
-            .try_exists()
-            .context("Failed to check dat backup existence")?
-        {
-            std::fs::copy(vanilla_path, &original_path)
-                .with_context(|| format!("Failed to copy {BACKUP_FILENAME} to ftl.dat"))?;
-        } else {
-            std::fs::copy(&original_path, vanilla_path).context("Failed to backup ftl.dat")?;
+                if entry.file_type().is_file() {
+                    let inner_path = entry
+                        .path()
+                        .strip_prefix(&path)
+                        .unwrap()
+                        .to_str()
+                        .context("Directory mod interior file path is not valid UTF-8")?;
+                    let vf = VirtualFile::from_path(entry.path());
+                    files.push((inner_path.into(), vf));
+                }
+            }
+
+            Box::new(LuaDirectoryFS::new(path).context("Failed to canonicalize directory mod path")?)
+        }
+        OpenModHandle::Zip { archive } => {
+            let mut tree = VfsTree::empty();
+            let archive = VfsZipArchive::adopt(vfs, archive, name);
+
+            for result in archive.files() {
+                let (entry, vf) = result.context("Failed to list zip file contents")?;
+
+                let name = entry.name().context("Zip file member has invalid name")?;
+                if name.ends_with(['/', '\\']) {
+                    continue;
+                }
+
+                let enclosed_name = entry.enclosed_name().unwrap().into_string().unwrap();
+                // Yes, we use name for the virtual tree but enclosed_name for the file list.
+                // This is how ftlman has historically done it so let's keep that behavior.
+                tree.write(&name, vf.clone(), true, false)
+                    .context("Failed to write directory mod file into VFS")?;
+                files.push((enclosed_name, vf))
+            }
+
+            Box::new(LuaVfsFS::new(tree, false))
+        }
+    };
+
+    Ok((lua_fs, files))
+}
+
+struct OutputTree<'vfs> {
+    map: HashMap<Arc<str>, VirtualFile<'vfs>>,
+    // not very good but good enough?
+    lower_map: HashMap<Box<str>, (Arc<str>, VirtualFile<'vfs>)>,
+}
+
+impl<'vfs> OutputTree<'vfs> {
+    fn new(pkg: VfsPkgArchive<'vfs>) -> Self {
+        let files_it = pkg.files();
+        let mut map = HashMap::with_capacity(files_it.len());
+        let mut lower_map = HashMap::with_capacity(files_it.len());
+        for (entry, vf) in pkg.files() {
+            let arc_name = Arc::<str>::from(entry.name());
+            map.insert(arc_name.clone(), vf.clone());
+            lower_map.insert(entry.name().to_lowercase().into_boxed_str(), (arc_name.clone(), vf));
         }
 
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(original_path)
-            .context("Failed to open ftl.dat")?
-    };
+        Self { map, lower_map }
+    }
 
+    fn get<'a>(&'a self, path: &'a str) -> Option<&'a VirtualFile<'vfs>> {
+        self.map.get(path)
+    }
+
+    fn get_case_insensitive<'a>(&'a self, path: &'a str) -> Option<(&'a Arc<str>, &'a VirtualFile<'vfs>)> {
+        if let Some((path, file)) = self.map.get_key_value(path) {
+            return Some((path, file));
+        }
+
+        let lower = path.to_lowercase();
+        if let Some((corrected, file)) = self.lower_map.get(&*lower) {
+            warn!("Path {path} wasn't found in the archive, using case-insensitive match {corrected} instead");
+            Some((corrected, file))
+        } else {
+            None
+        }
+    }
+
+    fn update(&mut self, path: Arc<str>, file: VirtualFile<'vfs>) {
+        self.map.insert(path.clone(), file.clone());
+        let lower = path.to_lowercase();
+        self.lower_map.insert(lower.into(), (path, file));
+    }
+}
+
+struct LuaOutputFS<'a, 'vfs> {
+    tree: &'a mut OutputTree<'vfs>,
+    // TODO: Don't do this ¯\_(ツ)_/¯
+    vtreefs: LuaVfsFS<'vfs>,
+}
+
+impl<'a, 'vfs> LuaOutputFS<'a, 'vfs> {
+    fn new(tree: &'a mut OutputTree<'vfs>) -> Result<Self> {
+        let mut vtree = VfsTree::empty();
+
+        for (name, vf) in tree.map.iter() {
+            vtree
+                .write(name, vf.clone(), true, false)
+                .with_context(|| format!("Failed to write {name} into temporary VFS tree"))?;
+        }
+
+        Ok(Self {
+            tree,
+            vtreefs: LuaVfsFS::new(vtree, true),
+        })
+    }
+}
+
+impl<'a, 'vfs> LuaFS for LuaOutputFS<'a, 'vfs> {
+    fn stat(&mut self, path: &str) -> std::io::Result<Option<crate::lua::io::LuaFileStats>> {
+        self.vtreefs.stat(path)
+    }
+
+    fn ls(&mut self, path: &str) -> std::io::Result<Vec<crate::lua::io::LuaDirEnt>> {
+        self.vtreefs.ls(path)
+    }
+
+    fn read_whole(&mut self, path: &str) -> std::io::Result<Arc<Vec<u8>>> {
+        self.vtreefs.read_whole(path)
+    }
+
+    fn write_whole(&mut self, path: &str, data: &[u8]) -> std::io::Result<()> {
+        let file = VirtualFile::from_vec(data.to_vec());
+
+        self.vtreefs.write_whole_file(path, file.clone())?;
+        let normalized_path = path_tree::parse_path(path).unwrap().join("/");
+        self.tree.update(normalized_path.into(), file);
+
+        Ok(())
+    }
+}
+
+fn apply_mods<'vfs>(
+    vfs: &'vfs Vfs<'vfs>,
+    mods: Vec<Mod>,
+    pkg: VfsPkgArchive<'vfs>,
+    on_progress: &mut dyn FnMut(ApplyStage),
+    mut diagnostics: Option<&mut Diagnostics<'_>>,
+    print_diagnostics: bool,
+) -> Result<OutputTree<'vfs>> {
     let lua = ModLuaRuntime::new().context("Failed to initiailize Lua runtime")?;
-    let mut pkg = silpkg::sync::Pkg::parse(data_file).context("Failed to parse ftl.dat")?;
-
-    const INSERT_FLAGS: silpkg::Flags = silpkg::Flags {
-        compression: silpkg::EntryCompression::None,
-    };
-
-    // not very good but good enough?
-    // TODO: ideally this would use the entry index directly
-    // changes in silpkg would be needed
-    let mut lower_paths_map: HashMap<String, String> =
-        pkg.paths().map(|path| (path.to_lowercase(), path.to_owned())).collect();
+    let mut current = OutputTree::new(pkg);
 
     for m in mods.into_iter().filter(|x| x.enabled) {
         let mod_name = m.title_or_filename();
         info!("Applying mod {mod_name}");
 
-        let mut handle = m
+        let handle = m
             .source
             .open()
             .with_context(|| format!("Failed to open mod {}", m.filename()))?;
+        let (mut mod_lua_fs, mod_paths) = index_mod(vfs, handle, format!("mods/{}", m.filename()))
+            .with_context(|| format!("Failed to index mod {}", m.filename()))?;
         let mut skipped_top_level_dirs = HashSet::new();
-        let paths = handle.paths()?;
-        let path_count = paths.len();
+        let path_count = mod_paths.len();
 
-        for (j, mut name) in paths.into_iter().enumerate() {
+        for (j, (mut name, mod_file)) in mod_paths.into_iter().enumerate() {
             // FIXME: handle this somewhere else... not here
             let fixed_name = name.replace('\\', "/");
             let archive_name = std::mem::replace(&mut name, fixed_name);
@@ -694,53 +568,34 @@ pub fn apply_ftl(
                 files_total: path_count,
             });
 
-            let xml_append_type = AppendType::from_filename(&name);
-
-            let mut read_from_mod_as_text = || {
-                read_encoded_text(
-                    handle
-                        .open(&archive_name)
-                        .with_context(|| format!("Failed to open {name} from mod {}", m.filename()))?,
-                )
-                .with_context(|| format!("Could not read {archive_name} from {}", m.filename()))
+            let read_mod_file_as_text = || {
+                mod_file
+                    .with_read(|x| read_encoded_text(x))
+                    .with_context(|| format!("Could not read {archive_name} from {}", m.filename()))
             };
 
-            if let Some((real_stem, operation)) = xml_append_type {
-                let real_name = format!("{real_stem}.xml");
+            if let Some((real_stem, operation)) = AppendType::from_filename(&name) {
+                let target_name = format!("{real_stem}.xml");
 
-                let real_name = if !pkg.contains(&real_name) {
-                    let lower = real_name.to_lowercase();
-                    if let Some(corrected) = lower_paths_map.get(&lower) {
-                        warn!(
-                            "Path {real_name} wasn't found in the archive, using case-insensitive match {corrected} instead"
-                        );
-                        corrected
-                    } else {
-                        &real_name
-                    }
-                } else {
-                    &real_name
+                let Some((real_target_name, input_file)) = current.get_case_insensitive(&target_name) else {
+                    warn!("Ignoring {name} with non-existent base file");
+                    continue;
                 };
+                let real_target_name = real_target_name.clone();
 
-                let original_text = {
-                    match pkg.open(real_name) {
-                        Ok(x) => std::io::read_to_string(x),
-                        Err(silpkg::sync::OpenError::NotFound) => {
-                            warn!("Ignoring {name} with non-existent base file");
-                            continue;
-                        }
-                        Err(silpkg::sync::OpenError::Io(x)) => Err(x),
-                    }
-                    .with_context(|| format!("Failed to extract {real_name} from ftl.dat"))?
-                };
+                let original_bytes = input_file
+                    .read()
+                    .with_context(|| format!("Failed to read base file {real_target_name}"))?;
+                let original_text = std::str::from_utf8(&original_bytes)
+                    .with_context(|| format!("Failed to decode base file {real_target_name}"))?;
 
-                trace!("Patching {real_name} according to {name}");
+                trace!("Patching {real_target_name} according to {name}");
 
-                let append_text = read_from_mod_as_text()?;
+                let append_text = read_mod_file_as_text()?;
 
                 let new_text = match operation {
                     AppendType::Xml(xml_append_type) => apply_one_xml(
-                        &original_text,
+                        original_text,
                         &append_text,
                         xml_append_type,
                         diagnostics
@@ -748,15 +603,16 @@ pub fn apply_ftl(
                             .map(|diagnostics| (diagnostics, Some(concat_into_box(&[m.filename(), "/", &name])))),
                     ),
                     AppendType::LuaAppend => {
-                        let (mut pkgfs, mut modfs) = make_lua_filesystems(&mut pkg, &mut handle)?;
+                        let mut output_fs = LuaOutputFS::new(&mut current)
+                            .context("Failed to set up Lua filesystem for current file state")?;
                         match lua.with_filesystems(
                             [
-                                ("pkg", &mut pkgfs as &mut dyn LuaFS),
-                                ("mod", &mut *modfs as &mut dyn LuaFS),
+                                ("pkg", &mut output_fs as &mut dyn LuaFS),
+                                ("mod", &mut *mod_lua_fs as &mut dyn LuaFS),
                             ],
                             || {
                                 Ok(apply_one_lua(
-                                    &original_text,
+                                    original_text,
                                     &append_text,
                                     &format!("@{name}"),
                                     Some(&format!("/{name}")),
@@ -770,51 +626,37 @@ pub fn apply_ftl(
                         }
                     }
                 }
-                .with_context(|| format!("Could not patch XML file {real_name} according to {name}"))?;
+                .with_context(|| format!("Could not patch XML file {real_target_name} according to {name}"))?;
 
                 if print_diagnostics && let Some(diag) = diagnostics.as_deref_mut() {
                     log_diagnostic_messages(&diag.take_messages());
                 }
 
-                match pkg.remove(real_name) {
-                    Ok(()) => {}
-                    Err(silpkg::sync::RemoveError::NotFound) => {}
-                    Err(x) => return Err(x).with_context(|| format!("Failed to remove {real_name} from ftl.dat"))?,
-                }
-
-                pkg.insert(real_name.clone(), INSERT_FLAGS)
-                    .map_err(|x| anyhow!(x))
-                    .and_then(|mut x| x.write_all(new_text.as_bytes()).map_err(Into::into))
-                    .with_context(|| format!("Failed to insert modified {real_name} into ftl.dat"))?;
+                current.update(real_target_name, VirtualFile::from_vec(new_text.into_bytes()));
             } else if name.ends_with(".xml.rawclobber") || name.ends_with(".rawclobber.xml") {
                 let target_name = name.strip_suffix(".rawclobber.xml").map_or_else(
                     || name.strip_suffix(".rawclobber").unwrap().to_owned(),
                     |n| format!("{n}.xml"),
                 );
 
-                let text = read_from_mod_as_text()?;
-                if pkg.contains(&target_name) {
+                let text = read_mod_file_as_text()?;
+
+                if current.get(&target_name).is_some() {
                     trace!("Overwriting {target_name}");
-                    pkg.remove(&target_name)
-                        .with_context(|| format!("Failed to remove {target_name} from ftl.dat"))?
                 } else {
                     trace!("Inserting {target_name}")
                 }
 
-                pkg.insert(target_name.clone(), INSERT_FLAGS)?
-                    .write_all(text.as_bytes())?;
-                lower_paths_map.insert(target_name.to_lowercase(), target_name);
+                current.update(target_name.into(), VirtualFile::from_vec(text.into_bytes()));
             } else {
-                if pkg.contains(&name) {
+                if current.get(&name).is_some() {
                     trace!("Overwriting {name}");
-                    pkg.remove(&name)
-                        .with_context(|| format!("Failed to remove {name} from ftl.dat"))?;
                 } else {
                     trace!("Inserting {name}");
                 }
 
                 if name.ends_with(".xml") {
-                    let original_text = read_from_mod_as_text()?;
+                    let original_text = read_mod_file_as_text()?;
 
                     let mut reader = speedy_xml::Reader::with_options(
                         &original_text,
@@ -854,44 +696,102 @@ pub fn apply_ftl(
                         writer.write_end(prefix, name)?;
                     }
 
-                    pkg.insert(name.clone(), INSERT_FLAGS)?
-                        .write_all(writer.finish()?.get_ref())?;
-                    lower_paths_map.insert(name.to_lowercase(), name);
+                    current.update(name.into(), VirtualFile::from_vec(writer.finish()?.into_inner()));
                 } else if !IGNORED_FILES_REGEX.is_match(&name) {
-                    let mut reader = handle
-                        .open(&archive_name)
-                        .with_context(|| format!("Failed to open {name} from mod {}", m.filename()))?;
-                    if name.ends_with(".txt") {
-                        pkg.insert(name.clone(), INSERT_FLAGS)?
-                            .write_all(
-                                convert_lf_to_crlf(
-                                    &read_encoded_text(reader).with_context(|| {
-                                        format!("Failed to decode {name} from mod {}", m.filename())
-                                    })?,
-                                )
-                                .as_bytes(),
-                            )
-                            .inspect(|_| {
-                                lower_paths_map.insert(name.to_lowercase(), name.clone());
-                            })
+                    let new_file = if name.ends_with(".txt") {
+                        let decoded_text = read_mod_file_as_text()?;
+                        let converted_text = match convert_lf_to_crlf(&decoded_text) {
+                            Cow::Borrowed(_) => decoded_text,
+                            Cow::Owned(converted) => converted,
+                        };
+                        VirtualFile::from_vec(converted_text.into_bytes())
                     } else {
-                        std::io::copy(&mut reader, &mut pkg.insert(name.clone(), INSERT_FLAGS)?).map(|_| ())
-                    }
-                    .with_context(|| format!("Failed to insert {name} into ftl.dat"))?;
+                        mod_file
+                    };
+
+                    current.update(name.into(), new_file);
                 }
             }
         }
         trace!("Applied {}", m.filename());
     }
 
-    trace!("Repacking");
-    if repack {
-        on_progress(ApplyStage::Repacking);
-        pkg.repack().context("Failed to repack ftl.dat")?;
-    }
-    pkg.flush()?;
+    Ok(current)
+}
 
-    Ok(())
+pub fn apply_ftl(
+    ftl_path: &Path,
+    mods: Vec<Mod>,
+    on_progress: &mut dyn FnMut(ApplyStage),
+    diagnostics: Option<&mut Diagnostics<'_>>,
+    print_diagnostics: bool,
+) -> Result<()> {
+    on_progress(ApplyStage::Preparing);
+
+    let (vanilla_file, target_file) = {
+        let vanilla_path = ftl_path.join("ftl.dat.vanilla");
+        let target_path = ftl_path.join("ftl.dat");
+
+        if !vanilla_path
+            .try_exists()
+            .context("Failed to check dat backup existence")?
+        {
+            std::fs::copy(&target_path, &vanilla_path).context("Failed to backup ftl.dat")?;
+        }
+
+        (
+            std::fs::OpenOptions::new()
+                .read(true)
+                .open(vanilla_path)
+                .context("Failed to open ftl.dat.vanilla")?,
+            std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(target_path)
+                .context("Failed to open ftl.dat")?,
+        )
+    };
+
+    let vanilla_pkg = silpkg::sync::Pkg::parse(vanilla_file).context("Failed to parse ftl.dat.vanilla")?;
+    let mut target_pkg = silpkg::sync::Pkg::create(target_file).context("Failed to write ftl.dat header")?;
+
+    Vfs::with_new(|vfs| -> Result<()> {
+        let output = apply_mods(
+            vfs,
+            mods,
+            VfsPkgArchive::adopt(vfs, vanilla_pkg, "ftl.dat".to_owned()),
+            on_progress,
+            diagnostics,
+            print_diagnostics,
+        )?;
+
+        const INSERT_FLAGS: silpkg::Flags = silpkg::Flags {
+            compression: silpkg::EntryCompression::None,
+        };
+
+        let files_total = output.map.len();
+        for (i, (name, vf)) in output.map.into_iter().enumerate() {
+            trace!("Inserting {vf:?} into ftl.dat as {name}");
+
+            on_progress(ApplyStage::Packing {
+                file_idx: i,
+                files_total,
+            });
+
+            target_pkg
+                .insert((&*name).into(), INSERT_FLAGS)
+                .map_err(anyhow::Error::from)
+                .and_then(|mut writer| {
+                    vf.with_read(|reader| std::io::copy(reader, &mut writer).map(|_| ()))
+                        .map_err(anyhow::Error::from)
+                })
+                .with_context(|| format!("Failed to insert {name} into ftl.dat"))?
+        }
+
+        target_pkg.flush()?;
+
+        Ok(())
+    })
 }
 
 #[derive(Debug)]
@@ -949,7 +849,6 @@ pub fn apply(
     ftl_path: PathBuf,
     state: Arc<Mutex<SharedState>>,
     hs: Option<hyperspace::Installer>,
-    settings: Settings,
     diagnostics: Option<&mut Diagnostics<'_>>,
 ) -> Result<()> {
     let mut lock = state.lock();
@@ -998,7 +897,7 @@ pub fn apply(
                     ..Mod::new_with_enabled(
                         ModSource::InMemoryZip {
                             filename: "hyperspace.ftl".to_string(),
-                            data: hyperspace_ftl,
+                            data: Arc::new(hyperspace_ftl),
                         },
                         true,
                     )
@@ -1016,12 +915,11 @@ pub fn apply(
     apply_ftl(
         &ftl_path,
         mods,
-        |stage| {
+        &mut |stage| {
             let mut lock = state.lock();
             lock.apply_stage = Some(stage);
             lock.ctx.request_repaint();
         },
-        settings.repack_ftl_data,
         diagnostics,
         true,
     )?;
