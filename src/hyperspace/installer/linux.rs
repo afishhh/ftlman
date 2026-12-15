@@ -1,4 +1,4 @@
-use std::{io::Cursor, path::Path, sync::LazyLock};
+use std::{borrow::Cow, io::Cursor, path::Path, sync::LazyLock};
 
 use anyhow::{Context, Result};
 use log::trace;
@@ -30,6 +30,8 @@ static ZIP_SO_REGEX: LazyLock<Regex> =
 pub fn install(ftl: &Path, version: &super::versions::Version, zip: &mut ZipArchive<Cursor<Vec<u8>>>) -> Result<()> {
     let shared_objects = zip
         .file_names()
+        .filter_map(Result::ok)
+        .map(Cow::into_owned)
         .filter(|name| ZIP_SO_REGEX.is_match(name))
         .map(|s| s.to_owned())
         .collect::<Vec<_>>();

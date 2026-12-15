@@ -586,8 +586,9 @@ fn make_lua_filesystems<'a, 'b>(
                 LuaDirectoryFS::new(path.clone()).context("Failed to create virtual filesystem for directory")?,
             ),
             OpenModHandle::Zip { archive } => {
-                let zip_vft = VirtualFileTree::from_paths(archive.file_names())
-                    .context("Failed to create virtual file tree for zip file")?;
+                let zip_vft =
+                    VirtualFileTree::from_paths(archive.file_names().filter_map(Result::ok).map(Cow::into_owned))
+                        .context("Failed to create virtual file tree for zip file")?;
                 Box::new(LuaZipFS(archive, zip_vft))
             }
         },

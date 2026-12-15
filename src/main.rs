@@ -2168,7 +2168,12 @@ impl OpenModHandle<'_> {
             Self::Zip { archive } => {
                 let mut out = Vec::new();
 
-                for name in archive.file_names().map(|s| s.to_string()).collect::<Vec<String>>() {
+                for name in archive
+                    .file_names()
+                    .filter_map(Result::ok)
+                    .map(Cow::into_owned)
+                    .collect::<Vec<String>>()
+                {
                     if !name.ends_with(['/', '\\']) {
                         out.push(
                             archive
