@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
-    io::{Cursor, Read},
+    io::{BufWriter, Cursor, Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
     time::Instant,
@@ -28,6 +28,8 @@ use crate::{
     vfs::{Vfs, VfsPkgArchive, VfsTree, VfsZipArchive, VirtualFile, path_tree},
     xmltree::{self, SimpleTreeBuilder, SimpleTreeEmitter, dom::DomTreeEmitter, emitter::TreeEmitter},
 };
+
+mod minpkg;
 
 // from: https://github.com/Vhati/Slipstream-Mod-Manager/blob/85cad4ffbef8583d908b189204d7d22a26be43f8/src/main/java/net/vhati/modmanager/core/ModUtilities.java#L267
 static WRAPPER_TAG_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(<[?]xml [^>]*?[?]>\n*)|(</?FTL>)").unwrap());
@@ -753,7 +755,6 @@ pub fn apply_ftl(
     };
 
     let vanilla_pkg = silpkg::sync::Pkg::parse(vanilla_file).context("Failed to parse ftl.dat.vanilla")?;
-    let mut target_pkg = silpkg::sync::Pkg::create(target_file).context("Failed to write ftl.dat header")?;
 
     Vfs::with_new(|vfs| -> Result<()> {
         let output = apply_mods(
@@ -765,30 +766,11 @@ pub fn apply_ftl(
             print_diagnostics,
         )?;
 
-        const INSERT_FLAGS: silpkg::Flags = silpkg::Flags {
-            compression: silpkg::EntryCompression::None,
-        };
-
-        let files_total = output.map.len();
-        for (i, (name, vf)) in output.map.into_iter().enumerate() {
-            trace!("Inserting {vf:?} into ftl.dat as {name}");
-
-            on_progress(ApplyStage::Packing {
-                file_idx: i,
-                files_total,
-            });
-
-            target_pkg
-                .insert((&*name).into(), INSERT_FLAGS)
-                .map_err(anyhow::Error::from)
-                .and_then(|mut writer| {
-                    vf.with_read(|reader| std::io::copy(reader, &mut writer).map(|_| ()))
-                        .map_err(anyhow::Error::from)
-                })
-                .with_context(|| format!("Failed to insert {name} into ftl.dat"))?
-        }
-
-        target_pkg.flush()?;
+        let mut target_writer = BufWriter::new(target_file);
+        let mut entries = output.map.iter().map(|(n, vf)| (&**n, vf)).collect::<Vec<_>>();
+        minpkg::write_pkg_from_files(&mut target_writer, on_progress, &mut entries)
+            .and_then(|()| target_writer.flush().map_err(Into::into))
+            .context("Failed to write ftl.dat")?;
 
         Ok(())
     })

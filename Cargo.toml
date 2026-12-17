@@ -31,7 +31,7 @@ ring = "0.17"
 crc32fast = "1"
 
 # Used to read/write SIL archives and mod files/dirs
-silpkg = "0.1.4"
+silpkg = { version = "=0.1.4", features = ["unstable_base"] }
 zip = "9"
 walkdir = "2"
 
