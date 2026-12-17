@@ -10,7 +10,7 @@ use std::{
     ffi::OsStr,
     fmt::Debug,
     fs::File,
-    io::{BufReader, Cursor, Read, Seek, Write},
+    io::{BufReader, Cursor, Read, Write},
     path::{Path, PathBuf},
     process::ExitCode,
     sync::{Arc, LazyLock, atomic::AtomicU64},
@@ -2052,16 +2052,22 @@ enum ModSource {
     InMemoryZip { filename: String, data: Arc<Vec<u8>> },
 }
 
-trait ReadSeek: Read + Seek {}
-impl<T: Read + Seek> ReadSeek for T {}
+struct ArcBytesAsRef(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for ArcBytesAsRef {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+enum OpenModHandleZip {
+    File(ZipArchive<std::fs::File>),
+    Memory(ZipArchive<Cursor<ArcBytesAsRef>>),
+}
 
 enum OpenModHandle {
-    Directory {
-        path: PathBuf,
-    },
-    Zip {
-        archive: ZipArchive<Box<dyn ReadSeek + Send + Sync + 'static>>,
-    },
+    Directory { path: PathBuf },
+    Zip(OpenModHandleZip),
 }
 
 impl ModSource {
@@ -2105,24 +2111,12 @@ impl ModSource {
 
                 OpenModHandle::Directory { path: path.clone() }
             }
-            Self::Zip { path } => OpenModHandle::Zip {
-                archive: zip::ZipArchive::new(Box::new(std::fs::File::open(path)?) as Box<dyn ReadSeek + Send + Sync>)?,
-            },
-            Self::InMemoryZip { data, .. } => {
-                struct HandleData(Arc<Vec<u8>>);
-
-                impl AsRef<[u8]> for HandleData {
-                    fn as_ref(&self) -> &[u8] {
-                        &self.0
-                    }
-                }
-
-                OpenModHandle::Zip {
-                    archive: zip::ZipArchive::new(
-                        Box::new(Cursor::new(HandleData(data.clone()))) as Box<dyn ReadSeek + Send + Sync>
-                    )?,
-                }
-            }
+            Self::Zip { path } => OpenModHandle::Zip(OpenModHandleZip::File(zip::ZipArchive::new(
+                std::fs::File::open(path)?,
+            )?)),
+            Self::InMemoryZip { data, .. } => OpenModHandle::Zip(OpenModHandleZip::Memory(zip::ZipArchive::new(
+                Cursor::new(ArcBytesAsRef(data.clone())),
+            )?)),
         })
     }
 }
@@ -2135,11 +2129,17 @@ impl OpenModHandle {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(e) => return Err(e.into()),
             },
-            OpenModHandle::Zip { archive } => Box::new(match archive.by_name(name) {
-                Ok(handle) => Box::new(handle),
-                Err(zip::result::ZipError::FileNotFound) => return Ok(None),
-                Err(e) => return Err(e.into()),
-            }),
+            OpenModHandle::Zip(zip) => {
+                let result: Result<Box<dyn Read>, _> = match zip {
+                    OpenModHandleZip::File(archive) => archive.by_name(name).map(|x| Box::new(x) as _),
+                    OpenModHandleZip::Memory(archive) => archive.by_name(name).map(|x| Box::new(x) as _),
+                };
+                Box::new(match result {
+                    Ok(handle) => handle,
+                    Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+                    Err(e) => return Err(e.into()),
+                })
+            }
         }))
     }
 }

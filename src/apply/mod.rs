@@ -16,7 +16,7 @@ use walkdir::WalkDir;
 use zip::ZipArchive;
 
 use crate::{
-    HyperspaceState, Mod, ModSource, OpenModHandle, SharedState,
+    HyperspaceState, Mod, ModSource, OpenModHandle, OpenModHandleZip, SharedState,
     cache::CACHE,
     hyperspace,
     lua::{
@@ -392,9 +392,12 @@ fn index_mod<'vfs>(
 
             Box::new(LuaDirectoryFS::new(path).context("Failed to canonicalize directory mod path")?)
         }
-        OpenModHandle::Zip { archive } => {
+        OpenModHandle::Zip(zip) => {
             let mut tree = VfsTree::new();
-            let archive = VfsZipArchive::new(vfs, archive, name);
+            let archive = match zip {
+                OpenModHandleZip::File(archive) => VfsZipArchive::new(vfs, archive, name),
+                OpenModHandleZip::Memory(archive) => VfsZipArchive::new(vfs, archive, name),
+            };
 
             for result in archive.files() {
                 let (entry, vf) = result.context("Failed to list zip file contents")?;
