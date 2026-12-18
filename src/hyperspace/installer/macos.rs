@@ -1,7 +1,7 @@
 use std::{borrow::Cow, io::Cursor, path::Path, sync::LazyLock};
 
 use anyhow::{Context as _, Result, bail};
-use log::{trace, warn};
+use log::trace;
 use regex::{Regex, RegexSet};
 use zip::ZipArchive;
 
@@ -152,7 +152,7 @@ pub fn sign(ftl: &Path) -> Result<()> {
     if codesign_backup.exists()
         && let Err(err) = std::fs::remove_dir_all(&codesign_backup)
     {
-        warn!("Failed to remove _CodeSignatureBackup: {err}");
+        log::warn!("Failed to remove _CodeSignatureBackup: {err}");
     }
 
     // codesign refuses to sign bundles carrying Finder info or quarantine attributes
