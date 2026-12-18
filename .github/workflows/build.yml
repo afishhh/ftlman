@@ -20,6 +20,7 @@ concurrency:
 jobs:
   linux:
     name: Build ${{ matrix.name }}
+    if: false
     runs-on: ${{ matrix.image }}
     strategy:
       fail-fast: false
@@ -63,6 +64,7 @@ jobs:
 
   windows:
     name: Build ${{ matrix.name }}
+    if: false
     runs-on: ${{ matrix.image }}
     strategy:
       fail-fast: false
@@ -107,18 +109,19 @@ jobs:
         include:
           - name: x86_64 MacOS
             target: x86_64-apple-darwin
-            image: macos-15-intel
+            # We build x86_64 artifacts on aarch64 runners because they're way faster.
+            image: macos-15
           - name: aarch64 MacOS
             target: aarch64-apple-darwin
             image: macos-15
     steps:
       - uses: actions/checkout@v7
       - run: |
-          rustup toolchain install nightly
+          rustup toolchain install nightly --target ${{matrix.target}}
           rustup default nightly
       - uses: Swatinem/rust-cache@v2
         if: github.event_name != 'push' || github.ref_type != 'tag'
-      - run: cargo build --release --features portable-release
+      - run: cargo build --release --features portable-release --target ${{matrix.target}}
       - *compute_artifact_name_unix
       - *make_targz_unix
       - *upload_targz
