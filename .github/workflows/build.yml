@@ -1,0 +1,124 @@
+name: build
+
+on:
+  push:
+    branches:
+      - master
+      - ci
+    tags:
+      - 'v0.*'
+  pull_request:
+    branches: [master]
+    paths-ignore:
+      - README.md
+      - CHANGELOG.md
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || (github.ref_name != 'master' && github.ref_name) || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64 Linux
+            target: x86_64-unknown-linux-gnu
+            image: ubuntu-24.04
+          - name: aarch64 Linux
+            target: aarch64-unknown-linux-gnu
+            image: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          rustup toolchain install nightly
+          rustup default nightly
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libfontconfig-dev
+      - uses: Swatinem/rust-cache@v2
+        if: github.event_name != 'push' || github.ref_type != 'tag'
+      - run: cargo build --release --features portable-release
+      - &compute_artifact_name_unix
+        name: Artifact name
+        id: artifact_name
+        run: |
+          PR=${{ github.event.pull_request.number && format('-pr{0}-{1}', github.event.pull_request.number, github.run_id) || '' }}
+          echo "name=ftlman$PR-${{matrix.target}}" >> "$GITHUB_OUTPUT"
+      - &make_targz_unix
+        run: |
+          mkdir -p ftlman/mods
+          pushd ftlman
+          ln -f ../target/release/ftlman ftlman
+          popd
+          zip -r ${{ steps.artifact_name.outputs.name }}.zip ftlman
+      - &upload_targz
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.artifact_name.outputs.name }}.tar.gz
+          archive: false
+
+  windows:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64 Windows
+            target: x86_64-pc-windows-msvc
+            image: windows-2025
+          - name: aarch64 Windows
+            target: aarch64-pc-windows-msvc
+            image: windows-11-arm
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          rustup toolchain install nightly
+          rustup default nightly
+      - uses: Swatinem/rust-cache@v2
+        if: github.event_name != 'push' || github.ref_type != 'tag'
+      - run: cargo build --release --features portable-release
+      - name: Artifact name
+        id: artifact_name
+        run: |
+          $pr = "${{ github.event.pull_request.number && format('-pr{0}-{1}', github.event.pull_request.number, github.run_id) || '' }}"
+          echo "name=ftlman$pr-${{matrix.target}}" >> "$env:GITHUB_OUTPUT"
+      - run: |
+          New-Item -ItemType Directory -Path ftlman\mods
+          cd ftlman
+          New-Item -ItemType HardLink -Path ftlman.exe -Target ../target/release/ftlman.exe
+          cd ..
+          Compress-Archive -Path ftlman -DestinationPath ${{steps.artifact_name.outputs.name}}.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.artifact_name.outputs.name }}.zip
+          archive: false
+
+  macos:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64 MacOS
+            target: x86_64-apple-darwin
+            image: macos-15-intel
+          - name: aarch64 MacOS
+            target: aarch64-apple-darwin
+            image: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          rustup toolchain install nightly
+          rustup default nightly
+      - uses: Swatinem/rust-cache@v2
+        if: github.event_name != 'push' || github.ref_type != 'tag'
+      - run: cargo build --release --features portable-release
+      - *compute_artifact_name_unix
+      - *make_targz_unix
+      - *upload_targz
