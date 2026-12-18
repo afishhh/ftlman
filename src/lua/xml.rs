@@ -284,7 +284,7 @@ impl UserData for LuaText {
     fn add_methods<M: LuaUserDataMethods<Self>>(methods: &mut M) {
         add_node_methods(methods);
         methods.add_meta_method("__tostring", |_, this, _: ()| {
-            Ok(format!("#text {:?}", &unsafe { *this.0.as_ptr() }.borrow().content))
+            Ok(format!("#text {:?}", unsafe { *this.0.as_ptr() }.borrow().content))
         });
     }
 }

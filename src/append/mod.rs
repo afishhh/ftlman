@@ -58,15 +58,10 @@ impl ElementFilter for SelectorFilter {
             }
         }
 
-        if self
+        !self
             .value
             .as_ref()
             .is_some_and(|value| !value.is_match(&element.get_text_trim()))
-        {
-            return false;
-        }
-
-        true
     }
 }
 

@@ -18,7 +18,7 @@ status-patch-download = Downloading game patch
 status-patch-download2 = Downloading patch for {$version} ({$done}/{$total})
 status-hyperspace-install = Installing Hyperspace
 status-applying-mod = Applying {$mod}
-status-repacking = Repacking archive
+status-packing = Packing archive ({$done}/{$total})
 status-scanning-mods = Scanning mod folder
 
 invalid-ftl-directory = Invalid FTL directory specified

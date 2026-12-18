@@ -1,10 +1,13 @@
 use std::{
     fs::FileType,
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use mlua::prelude::*;
 use serde::Serialize;
+
+use crate::vfs::{VfsTree, VirtualFile};
 
 #[derive(Serialize)]
 pub enum LuaFileType {
@@ -45,8 +48,64 @@ pub struct LuaDirEnt {
 pub trait LuaFS {
     fn stat(&mut self, path: &str) -> std::io::Result<Option<LuaFileStats>>;
     fn ls(&mut self, path: &str) -> std::io::Result<Vec<LuaDirEnt>>;
-    fn read_whole(&mut self, path: &str) -> std::io::Result<Vec<u8>>;
+    fn read_whole(&mut self, path: &str) -> std::io::Result<Arc<Vec<u8>>>;
     fn write_whole(&mut self, path: &str, data: &[u8]) -> std::io::Result<()>;
+}
+
+impl<T: LuaFS> LuaFS for &mut T {
+    fn stat(&mut self, path: &str) -> std::io::Result<Option<LuaFileStats>> {
+        T::stat(self, path)
+    }
+
+    fn ls(&mut self, path: &str) -> std::io::Result<Vec<LuaDirEnt>> {
+        T::ls(self, path)
+    }
+
+    fn read_whole(&mut self, path: &str) -> std::io::Result<Arc<Vec<u8>>> {
+        T::read_whole(self, path)
+    }
+
+    fn write_whole(&mut self, path: &str, data: &[u8]) -> std::io::Result<()> {
+        T::write_whole(self, path, data)
+    }
+}
+
+fn check_path(path: &str) -> LuaResult<&str> {
+    // A primitive way to disallow relative paths.
+    // this is not a security feature, only to allow future modifications to how
+    // a relative path might be handled.
+    match path.strip_prefix('/') {
+        Some(stripped) => Ok(stripped),
+        None => Err(LuaError::runtime("paths must start with '/'")),
+    }
+}
+
+impl LuaUserData for &mut dyn LuaFS {
+    fn add_fields<F: LuaUserDataFields<Self>>(_fields: &mut F) {}
+    fn add_methods<M: LuaUserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method_mut("stat", |lua, this, path: String| {
+            this.stat(check_path(&path)?)
+                .map_err(LuaError::external)
+                .map(|r| lua.to_value_with(&r, mlua::SerializeOptions::new().serialize_none_to_null(false)))
+        });
+
+        methods.add_method_mut("ls", |lua, this, path: String| {
+            this.ls(check_path(&path)?)
+                .map_err(LuaError::external)
+                .map(|r| lua.to_value(&r))
+        });
+
+        methods.add_method_mut("read", |lua, this, path: String| {
+            this.read_whole(check_path(&path)?)
+                .map_err(LuaError::external)
+                .map(|v| lua.create_string(&*v))
+        });
+
+        methods.add_method_mut("write", |_, this, (path, content): (String, LuaString)| {
+            this.write_whole(check_path(&path)?, &content.as_bytes())
+                .map_err(LuaError::external)
+        });
+    }
 }
 
 pub struct LuaDirectoryFS(PathBuf);
@@ -126,8 +185,8 @@ impl LuaFS for LuaDirectoryFS {
         Ok(result)
     }
 
-    fn read_whole(&mut self, path: &str) -> std::io::Result<Vec<u8>> {
-        self.resolve_path(path).and_then(std::fs::read)
+    fn read_whole(&mut self, path: &str) -> std::io::Result<Arc<Vec<u8>>> {
+        self.resolve_path(path).and_then(std::fs::read).map(Arc::new)
     }
 
     fn write_whole(&mut self, _path: &str, _data: &[u8]) -> std::io::Result<()> {
@@ -135,40 +194,150 @@ impl LuaFS for LuaDirectoryFS {
     }
 }
 
-fn check_path(path: &str) -> LuaResult<&str> {
-    // A primitive way to disallow relative paths.
-    // this is not a security feature, only to allow future modifications to how
-    // a relative path might be handled.
-    match path.strip_prefix('/') {
-        Some(stripped) => Ok(stripped),
-        None => Err(LuaError::runtime("paths must start with '/'")),
+pub struct LuaVfsFS<'vfs> {
+    tree: VfsTree<'vfs>,
+    writable: bool,
+}
+
+impl<'vfs> LuaVfsFS<'vfs> {
+    pub fn new(tree: VfsTree<'vfs>, writable: bool) -> Self {
+        Self { tree, writable }
+    }
+
+    pub fn write_whole_file(&mut self, path: &str, file: VirtualFile<'vfs>) -> std::io::Result<()> {
+        if self.writable {
+            self.tree.write(path, file, true, true)
+        } else {
+            Err(std::io::ErrorKind::ReadOnlyFilesystem.into())
+        }
     }
 }
 
-impl LuaUserData for &mut dyn LuaFS {
-    fn add_fields<F: LuaUserDataFields<Self>>(_fields: &mut F) {}
-    fn add_methods<M: LuaUserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method_mut("stat", |lua, this, path: String| {
-            this.stat(check_path(&path)?)
-                .map_err(LuaError::external)
-                .map(|r| lua.to_value_with(&r, mlua::SerializeOptions::new().serialize_none_to_null(false)))
+impl<'vfs> LuaFS for LuaVfsFS<'vfs> {
+    fn stat(&mut self, path: &str) -> std::io::Result<Option<LuaFileStats>> {
+        let result = self.tree.stat(path).map(|stat| match stat {
+            crate::vfs::Stat::Directory => LuaFileStats {
+                length: None,
+                kind: LuaFileType::Directory,
+            },
+            crate::vfs::Stat::File(meta) => LuaFileStats {
+                length: meta.length,
+                kind: if meta.is_regular_file {
+                    LuaFileType::File
+                } else {
+                    LuaFileType::Other
+                },
+            },
         });
 
-        methods.add_method_mut("ls", |lua, this, path: String| {
-            this.ls(check_path(&path)?)
-                .map_err(LuaError::external)
-                .map(|r| lua.to_value(&r))
-        });
+        match result {
+            Ok(stat) => Ok(Some(stat)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
 
-        methods.add_method_mut("read", |lua, this, path: String| {
-            this.read_whole(check_path(&path)?)
-                .map_err(LuaError::external)
-                .map(|v| lua.create_string(v))
-        });
+    fn ls(&mut self, path: &str) -> std::io::Result<Vec<LuaDirEnt>> {
+        self.tree.list(path).map(|iter| {
+            iter.map(|ent| LuaDirEnt {
+                filename: ent.name.into(),
+                kind: match ent.kind {
+                    crate::vfs::DirEntKind::Directory => LuaFileType::Directory,
+                    crate::vfs::DirEntKind::File(_) => {
+                        // ¯\_(ツ)_/¯
+                        // TODO: Just remove the Other category...?
+                        LuaFileType::File
+                    }
+                },
+            })
+            .collect()
+        })
+    }
 
-        methods.add_method_mut("write", |_, this, (path, content): (String, LuaString)| {
-            this.write_whole(check_path(&path)?, &content.as_bytes())
-                .map_err(LuaError::external)
-        });
+    fn read_whole(&mut self, path: &str) -> std::io::Result<Arc<Vec<u8>>> {
+        self.tree.get(path)?.read()
+    }
+
+    fn write_whole(&mut self, path: &str, data: &[u8]) -> std::io::Result<()> {
+        self.write_whole_file(path, VirtualFile::from_vec(data.to_vec()))
+    }
+}
+
+pub struct LuaOverlayFS<U, L> {
+    upper: U,
+    lower: L,
+}
+
+impl<U, L> LuaOverlayFS<U, L> {
+    pub fn new(upper: U, lower: L) -> Self {
+        Self { upper, lower }
+    }
+}
+
+impl<U: LuaFS, L: LuaFS> LuaFS for LuaOverlayFS<U, L> {
+    fn stat(&mut self, path: &str) -> std::io::Result<Option<crate::lua::io::LuaFileStats>> {
+        match self.upper.stat(path) {
+            Ok(Some(ok)) => Ok(Some(ok)),
+            Ok(None) => self.lower.stat(path),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn ls(&mut self, path: &str) -> std::io::Result<Vec<crate::lua::io::LuaDirEnt>> {
+        let mut upper_list = match self.upper.ls(path) {
+            Ok(list) => list,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(err) => return Err(err),
+        };
+
+        let mut lower_list = match self.lower.ls(path) {
+            Ok(list) => list,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(err) => return Err(err),
+        };
+
+        upper_list.sort_unstable_by(|x, y| x.filename.cmp(&y.filename));
+        lower_list.sort_unstable_by(|x, y| x.filename.cmp(&y.filename));
+
+        let mut result = Vec::new();
+        let mut upper_it = upper_list.into_iter().peekable();
+        let mut lower_it = lower_list.into_iter().peekable();
+
+        while let Some(next_lower) = lower_it.peek()
+            && let Some(next_upper) = upper_it.peek()
+        {
+            match next_lower.filename.cmp(&next_upper.filename) {
+                std::cmp::Ordering::Equal => {
+                    _ = lower_it.next();
+                }
+                std::cmp::Ordering::Less => {
+                    result.push(lower_it.next().unwrap());
+                }
+                std::cmp::Ordering::Greater => {
+                    result.push(upper_it.next().unwrap());
+                }
+            }
+        }
+
+        result.extend(lower_it);
+        result.extend(upper_it);
+
+        Ok(result)
+    }
+
+    fn read_whole(&mut self, path: &str) -> std::io::Result<Arc<Vec<u8>>> {
+        match self.upper.read_whole(path) {
+            Ok(ok) => Ok(ok),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => match self.lower.read_whole(path) {
+                Ok(ok) => Ok(ok),
+                Err(err) => Err(err),
+            },
+            Err(err) => Err(err),
+        }
+    }
+
+    // FIXME: this might allow some sus writes (like if pkg contains `a/b` as a file but we write `a/b/c`)
+    fn write_whole(&mut self, path: &str, data: &[u8]) -> std::io::Result<()> {
+        self.upper.write_whole(path, data)
     }
 }
