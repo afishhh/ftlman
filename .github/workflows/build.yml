@@ -34,14 +34,18 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: |
-          rustup toolchain install nightly
-          rustup default nightly
+          rustup toolchain install stable
+          rustup default stable
       - run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config libfontconfig-dev
       - uses: Swatinem/rust-cache@v2
         if: github.event_name != 'push' || github.ref_type != 'tag'
       - run: cargo build --release --features portable-release --target ${{matrix.target}}
+        env:
+          # Use stable rustc with RUSTC_BOOTSTRAP flag to avoid throwing away
+          # the cache every day.
+          RUSTC_BOOTSTRAP: 1
       - &compute_artifact_name_unix
         name: Artifact name
         id: artifact_name
@@ -77,11 +81,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: |
-          rustup toolchain install nightly
-          rustup default nightly
+          rustup toolchain install stable
+          rustup default stable
       - uses: Swatinem/rust-cache@v2
         if: github.event_name != 'push' || github.ref_type != 'tag'
       - run: cargo build --release --features portable-release
+        env:
+          RUSTC_BOOTSTRAP: 1
       - name: Artifact name
         id: artifact_name
         run: |
@@ -115,11 +121,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: |
-          rustup toolchain install nightly --target ${{matrix.target}}
-          rustup default nightly
+          rustup toolchain install stable --target ${{matrix.target}}
+          rustup default stable
       - uses: Swatinem/rust-cache@v2
         if: github.event_name != 'push' || github.ref_type != 'tag'
       - run: cargo build --release --features portable-release --target ${{matrix.target}}
+        env:
+          RUSTC_BOOTSTRAP: 1
       - *compute_artifact_name_unix
       - *make_targz_unix
       - *upload_targz
