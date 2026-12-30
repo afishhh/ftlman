@@ -14,13 +14,13 @@
       let
         inherit (fenix.packages.${system}.latest) toolchain;
         pkgs = nixpkgs.legacyPackages.${system};
-        libs = with pkgs; with pkgs.xorg;  [
+        libs = with pkgs; [
           libGL
           libGLU
           libxcb
-          libXcursor
-          libXrandr
-          libXi
+          libxcursor
+          libxrandr
+          libxi
           libxkbcommon
           gtk3
           atk
@@ -47,7 +47,7 @@
 
               buildInputs = libs ++ (with pkgs; [
                 wayland
-                xorg.libX11
+                libx11
               ]);
 
               src = ./.;
